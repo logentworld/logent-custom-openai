@@ -266,7 +266,7 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
                     return
                 }
                 if (running != null) {
-                    if (running.revision == revision && running.job.isActive) {
+                    if (running.revision == revision && !running.job.isCancelled) {
                         running.pending = null
                     } else {
                         running.pending = this
