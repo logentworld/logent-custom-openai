@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# 커밋 전에 금지 파일·매니페스트·API 잠금·버전 형식을 빠르게 점검해요.
+set -euo pipefail
+
+if [[ "${LOGENT_SKIP_HOOKS:-0}" == "1" ]]; then
+    exit 0
+fi
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+staged=()
+while IFS= read -r -d "" file; do
+    staged+=("$file")
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+if [[ ${#staged[@]} -eq 0 ]]; then
+    exit 0
+fi
+
+for file in "${staged[@]}"; do
+    case "$file" in
+        .github/workflows/*|build/*|dist/*|*.lpg|*.jks|*.keystore|keystore*)
+            echo "커밋할 수 없는 경로가 스테이징돼 있어요: $file" >&2
+            echo "GitHub Actions 워크플로·빌드 산출물·서명 키는 커밋하지 않아요." >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ -f logent-plugin.json ]] && command -v python3 >/dev/null 2>&1; then
+    python3 - << "PY_EOF"
+import json, sys
+data = json.load(open("logent-plugin.json", encoding="utf-8"))
+required = ("id", "key", "name", "entry", "apiMin", "apiMax")
+missing = [k for k in required if not data.get(k)]
+if missing:
+    print("logent-plugin.json에 필수 필드가 비어 있어요:", missing, file=sys.stderr)
+    sys.exit(1)
+PY_EOF
+fi
+
+if [[ -f plugin-api.lock ]]; then
+    pin="$(sed -n "s/^commit=//p" plugin-api.lock)"
+    if [[ ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "plugin-api.lock의 commit 해시 형식이 올바르지 않아요." >&2
+        exit 1
+    fi
+fi
+
+if [[ -f VERSION ]]; then
+    ver="$(tr -d "[:space:]" < VERSION)"
+    if [[ ! "$ver" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+        echo "VERSION 형식이 x.y.z가 아니에요: $ver" >&2
+        exit 1
+    fi
+fi
+
+if [[ -x scripts/format.sh ]] && command -v npx >/dev/null 2>&1; then
+    for file in "${staged[@]}"; do
+        case "$file" in
+            README.md|logent-plugin.json)
+                ./scripts/format.sh
+                break
+                ;;
+        esac
+    done
+fi

@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# 푸시 전에 로컬 단위 테스트와 lint를 실행해요. release.sh 직후에는 LOGENT_SKIP_PRE_PUSH=1로 중복 실행을 피해요.
+set -euo pipefail
+
+if [[ "${LOGENT_SKIP_HOOKS:-0}" == "1" || "${LOGENT_SKIP_PRE_PUSH:-0}" == "1" ]]; then
+    exit 0
+fi
+
+root="$(git rev-parse --show-toplevel)"
+cd "$root"
+
+if [[ -z "${ANDROID_HOME:-}" && -d /root/android-sdk ]]; then
+    export ANDROID_HOME=/root/android-sdk
+    export ANDROID_SDK_ROOT=/root/android-sdk
+fi
+
+if [[ -z "${ANDROID_HOME:-}" && ! -f local.properties ]]; then
+    echo "Android SDK 경로가 없어 pre-push 테스트를 건너뛰었어요. 푸시 전에 PRoot 환경에서 ./scripts/test.sh를 실행해 주세요." >&2
+    exit 0
+fi
+
+exec ./scripts/test.sh -PlogentPluginApiMavenLocal=true
