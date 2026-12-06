@@ -30,11 +30,14 @@ internal abstract class RequestSession : PluginAiSession {
 }
 
 internal fun PluginHttpResponse.retryAfterSeconds(): Long? {
-    val value = headers.entries.firstOrNull { it.key.equals("retry-after", ignoreCase = true) }?.value
+    val value = headers["Retry-After"]
+        ?: headers["retry-after"]
+        ?: headers.entries.firstOrNull { it.key.equals("retry-after", ignoreCase = true) }?.value
         ?: return null
-    value.trim().toLongOrNull()?.let { return it.takeIf { seconds -> seconds >= 0 } }
+    val trimmed = value.trim()
+    trimmed.toLongOrNull()?.let { return it.takeIf { seconds -> seconds >= 0 } }
     return runCatching {
-        val deadline = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+        val deadline = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
         ((deadline - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
     }.getOrNull()
 }

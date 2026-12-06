@@ -6,18 +6,17 @@ import com.sleepysoong.logent.plugin.ApiToolCall
 import com.sleepysoong.logent.plugin.ChatResult
 import com.sleepysoong.logent.plugin.PluginAiException
 import com.sleepysoong.logent.plugin.PluginAiStreamEvent
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 /** Responses의 델타와 최종 스냅샷을 중복하지 않고 하나의 완료 응답으로 합쳐요. */
 internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Unit) {
-    private val data = StringBuilder()
-    private val text = StringBuilder()
+    private val data = StringBuilder(256)
+    private val text = StringBuilder(256)
     private var finalText = ""
-    private val calls = linkedMapOf<String, Call>()
-    private val itemCalls = mutableMapOf<String, String>()
+    private var calls: LinkedHashMap<String, Call>? = null
+    private var itemCalls: HashMap<String, String>? = null
     private var inputTokens: Int? = null
     private var outputTokens: Int? = null
     private var responseModel: String? = null
@@ -31,9 +30,8 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
         if (line.isBlank()) {
             flush()
         } else if (line.startsWith("data:")) {
-            if (data.isNotEmpty()) data.append('\n')
-            data.append(line.removePrefix("data:").trimStart())
-            if (data.length == 6 && data.toString() == "[DONE]") flush()
+            data.appendSseDataLine(line)
+            if (data.isSseDone()) flush()
         }
     }
 
@@ -49,10 +47,10 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
         failure?.let { throw PluginAiException(it) }
         if (!completed) throw PluginAiException("Codex 스트림이 완료되기 전에 끊겼어요.")
         val content = text.toString().ifEmpty { finalText }
-        val toolCalls = calls.values.mapNotNull { call ->
+        val toolCalls = calls?.values?.mapNotNull { call ->
             val name = call.name?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             ApiToolCall(call.id, "function", ApiFunctionCall(name, call.arguments.toString().ifEmpty { "{}" }))
-        }.ifEmpty { null }
+        }?.ifEmpty { null }
         if (content.isEmpty() && toolCalls == null) throw PluginAiException("Codex 모델이 빈 응답을 반환했어요.")
         return ChatResult(
             ApiMessage("assistant", content.takeIf { it.isNotEmpty() }?.let(::JsonPrimitive), toolCalls = toolCalls),
@@ -61,14 +59,16 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
     }
 
     private fun flush() {
-        val payload = data.toString().trim()
-        data.setLength(0)
-        if (payload.isEmpty()) return
-        hasData = true
-        if (payload == "[DONE]") {
+        if (data.isEmpty()) return
+        if (data.isSseDone()) {
+            data.setLength(0)
+            hasData = true
             completed = true
             return
         }
+        val payload = data.takeTrimmedString()
+        if (payload.isEmpty()) return
+        hasData = true
         val event = parse(payload)
         when (event.stringValue("type")) {
             "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta" -> {
@@ -88,13 +88,13 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
                 }
             }
             "response.function_call_arguments.delta" -> {
-                val id = event.stringValue("item_id")?.let { itemCalls[it] } ?: return
-                val call = calls[id] ?: return
+                val id = event.stringValue("item_id")?.let { itemCalls?.get(it) } ?: return
+                val call = calls?.get(id) ?: return
                 event.stringValue("delta")?.let { call.arguments.append(it) }
             }
             "response.function_call_arguments.done" -> {
-                val id = event.stringValue("item_id")?.let { itemCalls[it] } ?: return
-                val call = calls[id] ?: return
+                val id = event.stringValue("item_id")?.let { itemCalls?.get(it) } ?: return
+                val call = calls?.get(id) ?: return
                 event.stringValue("arguments")?.let { call.arguments.setLength(0); call.arguments.append(it) }
             }
             "response.completed", "response.done", "response.incomplete" -> {
@@ -127,11 +127,11 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
         }
         val output = response["output"] as? JsonArray ?: return
         val final = if (text.isEmpty()) StringBuilder() else null
-        output.forEach { element ->
-            val item = element as? JsonObject ?: return@forEach
+        for (i in 0 until output.size) {
+            val item = output[i] as? JsonObject ?: continue
             when (item.stringValue("type")) {
                 "function_call" -> addCall(item)
-                "message" -> final?.append(messageText(item))
+                "message" -> if (final != null) appendMessageText(item, final)
             }
         }
         if (final != null && final.isNotEmpty()) finalText = final.toString()
@@ -139,8 +139,11 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
 
     private fun addCall(item: JsonObject) {
         val id = item.stringValue("call_id", "id") ?: return
-        val call = calls.getOrPut(id) { Call(id) }
-        item.stringValue("id")?.let { itemCalls[it] = id }
+        val callMap = calls ?: LinkedHashMap<String, Call>().also { calls = it }
+        val call = callMap.getOrPut(id) { Call(id) }
+        item.stringValue("id")?.let { itemId ->
+            (itemCalls ?: HashMap<String, String>().also { itemCalls = it })[itemId] = id
+        }
         item.stringValue("name")?.let { call.name = it }
         item["arguments"]?.let { arguments ->
             call.arguments.setLength(0)
@@ -148,16 +151,22 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
         }
     }
 
-    private fun messageText(item: JsonObject): String = (item["content"] as? JsonArray)?.joinToString("") { part ->
-        val obj = part as? JsonObject ?: return@joinToString ""
-        when (obj.stringValue("type")) {
-            "output_text", "text", "refusal" -> obj.stringValue("text", "refusal").orEmpty()
-            else -> ""
+    private fun messageText(item: JsonObject): String = buildString {
+        appendMessageText(item, this)
+    }
+
+    private fun appendMessageText(item: JsonObject, target: StringBuilder) {
+        val content = item["content"] as? JsonArray ?: return
+        for (i in 0 until content.size) {
+            val obj = content[i] as? JsonObject ?: continue
+            when (obj.stringValue("type")) {
+                "output_text", "text", "refusal" -> obj.stringValue("text", "refusal")?.let(target::append)
+            }
         }
-    }.orEmpty()
+    }
 
     private fun parse(payload: String): JsonObject =
-        runCatching { Json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
+        parseJsonObjectOrNull(payload)
             ?: throw PluginAiException("Codex 응답을 해석할 수 없어요.")
 
     private class Call(val id: String) {

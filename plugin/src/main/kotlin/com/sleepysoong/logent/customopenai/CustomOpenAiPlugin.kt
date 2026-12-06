@@ -1,9 +1,7 @@
 package com.sleepysoong.logent.customopenai
 
 import com.sleepysoong.logent.plugin.PLUGIN_DERIVED_SETTINGS_API_VERSION
-import com.sleepysoong.logent.plugin.ApiFunctionCall
 import com.sleepysoong.logent.plugin.ApiMessage
-import com.sleepysoong.logent.plugin.ApiToolCall
 import com.sleepysoong.logent.plugin.ChatResult
 import com.sleepysoong.logent.plugin.LogentPlugin
 import com.sleepysoong.logent.plugin.PluginAiException
@@ -18,10 +16,10 @@ import com.sleepysoong.logent.plugin.PluginDerivedSettingsHost
 import com.sleepysoong.logent.plugin.PluginHost
 import com.sleepysoong.logent.plugin.PluginHttpRequest
 import com.sleepysoong.logent.plugin.PluginHttpResponse
+import com.sleepysoong.logent.plugin.PluginService
 import com.sleepysoong.logent.plugin.PluginSetting
 import com.sleepysoong.logent.plugin.PluginSettingEntry
 import com.sleepysoong.logent.plugin.PluginSettingGroup
-import com.sleepysoong.logent.plugin.PluginService
 import com.sleepysoong.logent.plugin.PluginSettingKind
 import com.sleepysoong.logent.plugin.ToolSpec
 import java.time.Instant
@@ -33,20 +31,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
 
 /**
  * 여러 OpenAI 호환·NVIDIA NIM·Codex 구독 프로필을 AI 제공자로 기여해요.
@@ -63,55 +57,11 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
     private val codexAuth = ConcurrentHashMap<String, CodexAuthStore>()
     private val usageCache = ConcurrentHashMap<String, CachedUsage>()
     private val usageJobs = mutableMapOf<String, UsageJob>()
+    private val usageScope by lazy { CoroutineScope(SupervisorJob() + usageDispatcher) }
 
-    override fun settingGroups() = listOf(
-        PluginSettingGroup(
-            key = PROVIDERS_GROUP,
-            title = "제공자",
-            description = "서로 다른 서버·계정·모델을 프로필별로 관리해요.",
-            itemTitleKey = "name",
-            addLabel = "제공자 추가",
-            fields = listOf(
-                PluginSetting("name", "이름", defaultValue = "AI 제공자"),
-                PluginSetting(
-                    "type", "종류",
-                    kind = PluginSettingKind.SELECT,
-                    defaultValue = OPENAI_TYPE,
-                    options = listOf(OPENAI_TYPE, NVIDIA_TYPE, CODEX_TYPE),
-                ),
-                PluginSetting(
-                    "endpoint", "Endpoint",
-                    description = "HTTPS base 또는 전체 요청 주소예요. NVIDIA·Codex에서는 비우거나 OpenAI 기본값을 두면 종류별 기본 주소를 써요. OpenCode Go는 https://opencode.ai/inference/go 또는 https://opencode.ai/zen/go/v1을 넣어요.",
-                    defaultValue = OPENAI_ENDPOINT,
-                ),
-                PluginSetting(
-                    "model", "모델",
-                    description = "이 프로필이 실행할 모델 ID예요. NVIDIA·Codex·OpenCode Go에서는 비우거나 OpenAI 기본값을 두면 종류별 기본 모델을 써요.",
-                    defaultValue = OPENAI_MODEL,
-                ),
-                PluginSetting(
-                    "api-key", "API 키",
-                    description = "선택 입력이에요. 키 없는 OpenAI 호환 서버는 인증 헤더를 보내지 않아요. NVIDIA는 키가 필요해요.",
-                    kind = PluginSettingKind.SECRET,
-                ),
-                PluginSetting(
-                    "auth-json", "Codex 인증 JSON",
-                    description = "선택 입력이에요. 비어 있으면 최초 요청 때 Termux의 ~/.codex/auth.json을 읽고 갱신 토큰을 이 프로필에 저장해요.",
-                    kind = PluginSettingKind.SECRET,
-                ),
-            ),
-        ),
-    )
+    override fun settingGroups() = SETTING_GROUPS
 
-    override fun derivedSettings() = listOf(
-        PluginDerivedSetting(
-            groupKey = PROVIDERS_GROUP,
-            key = USAGE_KEY,
-            title = "OpenCode Go 사용량",
-            description = "Go 프로필의 5시간·주간·월간 남은 사용량과 리셋 시각이에요.",
-            dependencyKeys = USAGE_DEPENDENCIES,
-        ),
-    )
+    override fun derivedSettings() = DERIVED_SETTINGS
 
     override fun services(host: PluginHost): List<PluginService> =
         host.settingEntries(PROVIDERS_GROUP).map { entry ->
@@ -149,7 +99,9 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
         private val profile: ProviderProfile,
         entry: PluginSettingEntry,
     ) : RequestSession() {
-        private val endpoint = ProviderEndpoint.chatCompletions(profile.endpoint)
+        private val endpoint = profile.chatCompletionsEndpoint
+        private val userAgent = "${OpenCodeGo.USER_AGENT}${host.appVersion}"
+        private val authHeader = if (profile.apiKey.isNotEmpty()) "Bearer ${profile.apiKey}" else null
 
         /** API 5 파생 설정을 지원하지 않는 호스트에서는 null이에요. */
         private val derivedHost = host as? PluginDerivedSettingsHost
@@ -183,11 +135,7 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
 
         /** 다른 출처로 리다이렉트될 때 대화 식별자를 넘기지 않도록 호스트에 직접 알려요. */
         private val protectedHeaders: Set<String> =
-            if (goSessionId == null) emptySet() else setOf(OpenCodeGo.SESSION_HEADER)
-        private val json = Json {
-            ignoreUnknownKeys = true
-            explicitNulls = false
-        }
+            if (goSessionId == null) emptySet() else GO_PROTECTED_HEADERS
 
         override suspend fun complete(request: PluginAiRequest): ChatResult = runRequest {
             val result = completeOnce(request)
@@ -216,8 +164,8 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
             request: PluginAiRequest,
             onEvent: (PluginAiStreamEvent) -> Unit,
         ): ChatResult {
-            val state = StreamState(json, onEvent)
-            val result = host.httpStream(httpRequest(request, stream = true), { state.accept(it) }, protectedHeaders)
+            val state = ChatCompletionsStream(onEvent)
+            val result = host.httpStream(httpRequest(request, stream = true), state::accept, protectedHeaders)
             if (result.exceptionOrNull() is UnsupportedOperationException) {
                 return completeOnce(request)
             }
@@ -240,50 +188,60 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
             PluginHttpRequest(
                 method = "POST",
                 url = endpoint,
-                headers = buildMap {
-                    if (profile.apiKey.isNotEmpty()) put("Authorization", "Bearer ${profile.apiKey}")
+                headers = buildMap(5) {
+                    if (authHeader != null) put("Authorization", authHeader)
                     put("Content-Type", "application/json")
                     put("Accept", if (stream) "text/event-stream" else "application/json")
-                    put("User-Agent", "${OpenCodeGo.USER_AGENT}${host.appVersion}")
+                    put("User-Agent", userAgent)
                     if (goSessionId != null) put(OpenCodeGo.SESSION_HEADER, goSessionId)
                 },
-                body = requestBody(request, stream).toString(),
+                body = requestBody(request, stream),
                 timeoutSeconds = 120,
                 maxResponseBytes = 4 * 1024 * 1024,
             )
 
-        private fun requestBody(request: PluginAiRequest, stream: Boolean): JsonObject = buildJsonObject {
-            put("model", modelFor(request))
-            put("stream", stream)
-            put("messages", buildJsonArray {
-                request.messages.forEach { add(json.encodeToJsonElement(ApiMessage.serializer(), it)) }
-            })
-            if (request.tools.isNotEmpty()) {
-                put("tools", toolsJson(request.tools))
-                put("tool_choice", "auto")
-            }
-            if (stream) {
-                put("stream_options", buildJsonObject { put("include_usage", true) })
-            }
-        }
-
         /**
-         * 도구 스키마는 `type`을 반드시 포함해요.
+         * 메시지마다 중간 JsonObject 트리를 만들지 않고 바로 JSON 문자열을 조립해요.
          *
-         * kotlinx.serialization은 기본값을 생략하므로 [ToolSpec]을 그대로 직렬화하면
-         * `"type":"function"`이 빠지고, 게이트웨이는 그 배열을 도구가 아닌 값으로 보고
-         * 모델에 도구를 전혀 전달하지 않아요. 그래서 필수 필드를 직접 써요.
+         * 도구 스키마는 `type`을 반드시 포함해요. kotlinx.serialization은 기본값을 생략하므로
+         * [ToolSpec]을 그대로 직렬화하면 `"type":"function"`이 빠지고 게이트웨이가 도구를
+         * 무시해요. 그래서 필수 필드를 직접 써요.
          */
-        private fun toolsJson(tools: List<ToolSpec>): JsonArray = buildJsonArray {
-            tools.forEach { tool ->
-                add(buildJsonObject {
-                    put("type", tool.type.ifBlank { "function" })
-                    put("function", buildJsonObject {
-                        put("name", tool.function.name)
-                        put("description", tool.function.description)
-                        put("parameters", tool.function.parameters)
-                    })
-                })
+        private fun requestBody(request: PluginAiRequest, stream: Boolean): String =
+            buildString(256 + request.messages.size * 128 + request.tools.size * 192) {
+                append("{\"model\":")
+                appendJsonString(modelFor(request))
+                append(",\"stream\":")
+                append(stream)
+                append(",\"messages\":[")
+                request.messages.forEachIndexed { index, message ->
+                    if (index > 0) append(',')
+                    append(PluginJson.encodeToString(ApiMessage.serializer(), message))
+                }
+                append(']')
+                if (request.tools.isNotEmpty()) {
+                    append(",\"tools\":[")
+                    appendToolsJson(request.tools)
+                    append("],\"tool_choice\":\"auto\"")
+                }
+                if (stream) {
+                    append(",\"stream_options\":{\"include_usage\":true}")
+                }
+                append('}')
+            }
+
+        private fun StringBuilder.appendToolsJson(tools: List<ToolSpec>) {
+            tools.forEachIndexed { index, tool ->
+                if (index > 0) append(',')
+                append("{\"type\":")
+                appendJsonString(tool.type.ifBlank { "function" })
+                append(",\"function\":{\"name\":")
+                appendJsonString(tool.function.name)
+                append(",\"description\":")
+                appendJsonString(tool.function.description)
+                append(",\"parameters\":")
+                append(tool.function.parameters.toString())
+                append("}}")
             }
         }
 
@@ -294,13 +252,14 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
         private fun scheduleUsage() {
             if (!profile.isOpenCodeGo) return
             val revision = usageRevision ?: return
+            // open 뒤에 일반 필드가 바뀌었으면 잠금을 잡기 전에 빠르게 건너뛰어요.
+            if (currentUsageRevision() != revision) return
+            val nowNanos = System.nanoTime()
             val job = synchronized(usageJobs) {
-                // open 뒤에 일반 필드가 바뀌었으면 이 세션의 revision으로는 조회하지 않아요.
-                if (currentUsageRevision() != revision) return
                 val running = usageJobs[profile.id]
                 val cached = usageCache[profile.id]
                 if (cached != null && cached.revision == revision &&
-                    cached.readAt.isAfter(Instant.now().minusSeconds(USAGE_CACHE_SECONDS))
+                    (nowNanos - cached.readAtNanos) in 0L until USAGE_CACHE_NANOS
                 ) {
                     running?.pending = null
                     if (running != null && running.revision != revision) running.job.cancel()
@@ -315,7 +274,7 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
                     }
                     return
                 }
-                val task = CoroutineScope(usageDispatcher).launch(start = CoroutineStart.LAZY) {
+                val task = usageScope.launch(start = CoroutineStart.LAZY) {
                     try {
                         val updated = withTimeout(20_000) { refreshUsage(revision) }
                         currentCoroutineContext().ensureActive()
@@ -352,21 +311,20 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
         }.getOrNull()
 
         private suspend fun refreshUsage(revision: String): CachedUsage? {
-            // 조회를 만들기 전과 보내기 직전에 revision이 그대로인지 확인해요.
-            if (currentUsageRevision() != revision) return null
-            val url = OpenCodeGo.usageUrl(endpoint) ?: return null
+            val url = OpenCodeGo.usageUrl(profile.endpointUri) ?: return null
             val request = PluginHttpRequest(
                 method = "GET",
                 url = url,
-                headers = buildMap {
-                    if (profile.apiKey.isNotEmpty()) put("Authorization", "Bearer ${profile.apiKey}")
+                headers = buildMap(3) {
+                    if (authHeader != null) put("Authorization", authHeader)
                     put("Accept", "application/json")
-                    put("User-Agent", "${OpenCodeGo.USER_AGENT}${host.appVersion}")
+                    put("User-Agent", userAgent)
                 },
                 timeoutSeconds = 20,
                 maxResponseBytes = 64 * 1024,
             )
             currentCoroutineContext().ensureActive()
+            // 네트워크 요청을 보내기 직전에 revision이 그대로인지 한 번 더 확인해요.
             if (currentUsageRevision() != revision) return null
             val response = host.http(request, emptySet()).getOrThrow()
             currentCoroutineContext().ensureActive()
@@ -381,7 +339,7 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
                 revision,
                 text,
             )?.getOrNull() == true
-            return if (written) CachedUsage(revision, Instant.now()) else null
+            return if (written) CachedUsage(revision, System.nanoTime()) else null
         }
 
         private fun ensureSuccess(response: PluginHttpResponse, model: String) {
@@ -432,146 +390,41 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
         private fun parseCompletion(body: String): ChatResult {
             val root = parseObject(body)
             root["error"]?.let { throw PluginAiException(errorText(it)) }
-            val message = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject?.get("message")
-                ?.let { json.decodeFromJsonElement(ApiMessage.serializer(), it) }
+            val choice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
+            val message = choice?.get("message")
+                ?.let { PluginJson.decodeFromJsonElement(ApiMessage.serializer(), it) }
                 ?: throw PluginAiException("OpenAI 호환 응답에 message가 없어요.")
+            val usage = root["usage"] as? JsonObject
             return ChatResult(
                 message = message,
-                inputTokens = usage(root, "prompt_tokens"),
-                outputTokens = usage(root, "completion_tokens"),
-                responseModel = root["model"]?.stringOrNull(),
+                inputTokens = usage?.intValue("prompt_tokens"),
+                outputTokens = usage?.intValue("completion_tokens"),
+                responseModel = root.rawString("model"),
             )
         }
 
         private fun parseObject(body: String): JsonObject =
-            runCatching { json.parseToJsonElement(body).jsonObject }
+            runCatching { PluginJson.parseToJsonElement(body).jsonObject }
                 .getOrElse { throw PluginAiException("OpenAI 호환 응답을 해석하지 못했어요.", cause = it) }
 
         private fun errorMessage(body: String): String? {
-            val root = runCatching { parseObject(body) }.getOrNull() ?: return null
+            val root = parseJsonObjectOrNull(body) ?: return null
             return root["error"]?.let(::errorText)
-                ?: root["detail"]?.stringOrNull()
-                ?: root["message"]?.stringOrNull()
+                ?: root.rawString("detail")
+                ?: root.rawString("message")
         }
 
-        private fun errorText(element: kotlinx.serialization.json.JsonElement): String =
-            (element as? JsonObject)?.get("message")?.stringOrNull()
-                ?: element.stringOrNull()
-                ?: "OpenAI 호환 서버가 요청을 거부했어요."
-
-        private fun usage(root: JsonObject, key: String): Int? =
-            (root["usage"] as? JsonObject)?.get(key)?.jsonPrimitive?.content?.toIntOrNull()
-
-        private fun kotlinx.serialization.json.JsonElement.stringOrNull(): String? =
-            (this as? JsonPrimitive)?.takeIf { it.isString }?.content
-    }
-
-    private class StreamState(
-        private val json: Json,
-        private val onEvent: (PluginAiStreamEvent) -> Unit,
-    ) {
-        private val text = StringBuilder()
-        private val calls = sortedMapOf<Int, CallBuilder>()
-        private val data = StringBuilder()
-        private var sawData = false
-        private var finished = false
-        private var inputTokens: Int? = null
-        private var outputTokens: Int? = null
-        private var responseModel: String? = null
-
-        val hasData: Boolean get() = sawData || text.isNotEmpty() || calls.isNotEmpty()
-
-        fun accept(line: String) {
-            if (line.isBlank()) {
-                flush()
-                return
-            }
-            if (!line.startsWith("data:")) return
-            if (data.isNotEmpty()) data.append('\n')
-            data.append(line.removePrefix("data:").trimStart())
-            if (data.toString().trim() == "[DONE]") flush()
-        }
-
-        fun finish(): ChatResult {
-            flush()
-            if (!finished) throw PluginAiException("OpenAI 호환 스트림이 완료되기 전에 끊겼어요.")
-            if (!hasData) throw PluginAiException("OpenAI 호환 스트림에 응답 데이터가 없어요.")
-            val content = text.toString()
-            val toolCalls = calls.map { (index, builder) ->
-                ApiToolCall(
-                    id = builder.id ?: "call_$index",
-                    type = "function",
-                    function = ApiFunctionCall(builder.name.toString(), builder.arguments.toString().ifEmpty { "{}" }),
-                )
-            }.ifEmpty { null }
-            if (content.isEmpty() && toolCalls == null) throw PluginAiException("OpenAI 호환 모델이 빈 응답을 반환했어요.")
-            return ChatResult(
-                message = ApiMessage(
-                    role = "assistant",
-                    content = content.takeIf { it.isNotEmpty() }?.let { JsonPrimitive(it) },
-                    toolCalls = toolCalls,
-                ),
-                inputTokens = inputTokens,
-                outputTokens = outputTokens,
-                responseModel = responseModel,
-            )
-        }
-
-        private fun flush() {
-            val payload = data.toString().trim()
-            data.setLength(0)
-            if (payload.isEmpty()) return
-            if (payload == "[DONE]") {
-                finished = true
-                return
-            }
-            sawData = true
-            val root = runCatching { json.parseToJsonElement(payload).jsonObject }
-                .getOrElse { throw PluginAiException("OpenAI 호환 스트림을 해석하지 못했어요.", cause = it) }
-            root["error"]?.let { throw PluginAiException(streamError(it)) }
-            responseModel = root["model"]?.jsonPrimitive?.takeIf { it.isString }?.content ?: responseModel
-            (root["usage"] as? JsonObject)?.let { usage ->
-                inputTokens = usage["prompt_tokens"]?.jsonPrimitive?.content?.toIntOrNull() ?: inputTokens
-                outputTokens = usage["completion_tokens"]?.jsonPrimitive?.content?.toIntOrNull() ?: outputTokens
-            }
-            val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
-            if (choice?.get("finish_reason")?.jsonPrimitive?.takeIf { it.isString }?.content != null) finished = true
-            val delta = choice?.get("delta") as? JsonObject ?: return
-            delta["content"]?.jsonPrimitive?.takeIf { it.isString }?.content?.takeIf { it.isNotEmpty() }?.let {
-                text.append(it)
-                onEvent(PluginAiStreamEvent.Content(it))
-            }
-            val reasoning = delta["reasoning"]?.jsonPrimitive?.takeIf { it.isString }?.content
-                ?: delta["reasoning_content"]?.jsonPrimitive?.takeIf { it.isString }?.content
-            if (!reasoning.isNullOrEmpty()) onEvent(PluginAiStreamEvent.Reasoning(reasoning))
-            (delta["tool_calls"] as? JsonArray)?.forEach { element ->
-                val call = element as? JsonObject ?: return@forEach
-                val index = call["index"]?.jsonPrimitive?.content?.toIntOrNull() ?: 0
-                val builder = calls.getOrPut(index) { CallBuilder() }
-                call["id"]?.jsonPrimitive?.takeIf { it.isString }?.content?.let { builder.id = it }
-                val function = call["function"] as? JsonObject ?: return@forEach
-                function["name"]?.jsonPrimitive?.takeIf { it.isString }?.content?.let { builder.name.append(it) }
-                function["arguments"]?.jsonPrimitive?.takeIf { it.isString }?.content?.let { builder.arguments.append(it) }
-            }
-        }
-
-        private fun streamError(element: kotlinx.serialization.json.JsonElement): String =
-            (element as? JsonObject)?.get("message")?.jsonPrimitive?.takeIf { it.isString }?.content
+        private fun errorText(element: JsonElement): String =
+            (element as? JsonObject)?.rawString("message")
                 ?: (element as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: "OpenAI 호환 스트림이 오류를 반환했어요."
-
-        private class CallBuilder {
-            var id: String? = null
-            val name = StringBuilder()
-            val arguments = StringBuilder()
-        }
+                ?: "OpenAI 호환 서버가 요청을 거부했어요."
     }
 
     /**
      * 60초 재사용 판단에 쓰는 값이에요.
      * revision은 불투명 토큰이라 data class 문자열 표현에 노출되지 않도록 일반 클래스로 둬요.
      */
-    private class CachedUsage(val revision: String, val readAt: Instant)
+    private class CachedUsage(val revision: String, val readAtNanos: Long)
 
     private class UsageJob(
         val revision: String,
@@ -580,10 +433,60 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
     )
 
     companion object {
-        private const val USAGE_CACHE_SECONDS = 60L
+        private const val USAGE_CACHE_NANOS = 60_000_000_000L
         private const val USAGE_KEY = "usage"
 
         /** 사용량을 무효화해야 하는 같은 그룹의 일반 필드예요. */
         private val USAGE_DEPENDENCIES = listOf("type", "endpoint", "model", "api-key")
+        private val GO_PROTECTED_HEADERS = setOf(OpenCodeGo.SESSION_HEADER)
+
+        private val SETTING_GROUPS = listOf(
+            PluginSettingGroup(
+                key = PROVIDERS_GROUP,
+                title = "제공자",
+                description = "서로 다른 서버·계정·모델을 프로필별로 관리해요.",
+                itemTitleKey = "name",
+                addLabel = "제공자 추가",
+                fields = listOf(
+                    PluginSetting("name", "이름", defaultValue = "AI 제공자"),
+                    PluginSetting(
+                        "type", "종류",
+                        kind = PluginSettingKind.SELECT,
+                        defaultValue = OPENAI_TYPE,
+                        options = listOf(OPENAI_TYPE, NVIDIA_TYPE, CODEX_TYPE),
+                    ),
+                    PluginSetting(
+                        "endpoint", "Endpoint",
+                        description = "HTTPS base 또는 전체 요청 주소예요. NVIDIA·Codex에서는 비우거나 OpenAI 기본값을 두면 종류별 기본 주소를 써요. OpenCode Go는 https://opencode.ai/inference/go 또는 https://opencode.ai/zen/go/v1을 넣어요.",
+                        defaultValue = OPENAI_ENDPOINT,
+                    ),
+                    PluginSetting(
+                        "model", "모델",
+                        description = "이 프로필이 실행할 모델 ID예요. NVIDIA·Codex·OpenCode Go에서는 비우거나 OpenAI 기본값을 두면 종류별 기본 모델을 써요.",
+                        defaultValue = OPENAI_MODEL,
+                    ),
+                    PluginSetting(
+                        "api-key", "API 키",
+                        description = "선택 입력이에요. 키 없는 OpenAI 호환 서버는 인증 헤더를 보내지 않아요. NVIDIA는 키가 필요해요.",
+                        kind = PluginSettingKind.SECRET,
+                    ),
+                    PluginSetting(
+                        "auth-json", "Codex 인증 JSON",
+                        description = "선택 입력이에요. 비어 있으면 최초 요청 때 Termux의 ~/.codex/auth.json을 읽고 갱신 토큰을 이 프로필에 저장해요.",
+                        kind = PluginSettingKind.SECRET,
+                    ),
+                ),
+            ),
+        )
+
+        private val DERIVED_SETTINGS = listOf(
+            PluginDerivedSetting(
+                groupKey = PROVIDERS_GROUP,
+                key = USAGE_KEY,
+                title = "OpenCode Go 사용량",
+                description = "Go 프로필의 5시간·주간·월간 남은 사용량과 리셋 시각이에요.",
+                dependencyKeys = USAGE_DEPENDENCIES,
+            ),
+        )
     }
 }

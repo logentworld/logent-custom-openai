@@ -8,8 +8,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -49,14 +49,14 @@ internal class CodexCredentials(
             // 사용자가 인증을 비우거나 교체했다면 새 인증을 대신 읽지 않아요.
             val known = previous
             previous = null
-            val liveAuth = if (known == null) null else host.settingEntries(PROVIDERS_GROUP)
-                .firstOrNull { it.id == profileId }?.values?.get("auth-json")
-            if (known != null && known.current != null && liveAuth == known.storedAuth &&
-                known.storedAuth != initialAuth
-            ) {
-                current = known.current
-                storedAuth = known.storedAuth
-                tokens = current
+            if (known != null && known.current != null && known.storedAuth != initialAuth) {
+                val liveAuth = host.settingEntries(PROVIDERS_GROUP)
+                    .firstOrNull { it.id == profileId }?.values?.get("auth-json")
+                if (liveAuth == known.storedAuth) {
+                    current = known.current
+                    storedAuth = known.storedAuth
+                    tokens = current
+                }
             }
         }
         if (tokens == null) {
@@ -106,12 +106,12 @@ internal class CodexCredentials(
             PluginHttpRequest(
                 method = "POST",
                 url = "https://auth.openai.com/oauth/token",
-                headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
+                headers = FORM_HEADERS,
                 body = "grant_type=refresh_token&client_id=app_EMoamEEZ73f0CkXaXp7hrann&refresh_token=" +
                     URLEncoder.encode(tokens.refreshToken, Charsets.UTF_8.name()),
             ),
         ).getOrThrow()
-        val payload = runCatching { Json.parseToJsonElement(response.body) as? JsonObject }.getOrNull()
+        val payload = parseJsonObjectOrNull(response.body)
         val access = payload?.stringValue("access_token")
         if (response.status !in 200..299 || payload == null || access == null) {
             throw PluginAiException(
@@ -120,13 +120,15 @@ internal class CodexCredentials(
                 response.status, response.retryAfterSeconds(),
             )
         }
+        val jwt = jwtPayload(access)
         val expiry = payload.longValue("expires_in")?.let { System.currentTimeMillis() + it * 1000 }
-            ?: expiryFromAccessToken(access)
+            ?: jwt?.expiryFromPayload()
         return tokens.updated(
             access,
             payload.stringValue("refresh_token") ?: tokens.refreshToken,
             expiry,
             payload.stringValue("id_token"),
+            jwt?.accountIdFromPayload(),
         )
     }
 }
@@ -139,31 +141,62 @@ internal class CodexTokens(
     val expiresAtMillis: Long?,
     val raw: JsonObject,
 ) {
-    fun updated(access: String, refresh: String, expiry: Long?, idToken: String?): CodexTokens {
+    fun updated(
+        access: String,
+        refresh: String,
+        expiry: Long?,
+        idToken: String?,
+        jwtAccountId: String? = jwtPayload(access)?.accountIdFromPayload(),
+    ): CodexTokens {
         val nested = raw["tokens"] as? JsonObject
         val source = nested ?: raw
-        val account = accountIdFromAccessToken(access) ?: accountId
-        val fields = buildJsonObject {
-            source.forEach { (key, value) -> if (key !in TOKEN_FIELDS) put(key, value) }
-            put("access_token", access)
-            if (refresh.isNotBlank()) put("refresh_token", refresh)
-            if (idToken != null) put("id_token", idToken)
-            if (account != null) put("account_id", account)
-            if (expiry != null) {
-                val previous = source.longValue("expires_at", "expires")
-                val key = if (source.containsKey("expires")) "expires" else "expires_at"
-                put(key, if (previous != null && previous <= 10_000_000_000L) expiry / 1000 else expiry)
-            }
-        }
+        val account = jwtAccountId ?: accountId
+        val lastRefresh = JsonPrimitive(Instant.now().toString())
         val root = if (nested != null) {
-            JsonObject(raw + mapOf("tokens" to fields, "last_refresh" to JsonPrimitive(Instant.now().toString())))
+            val fields = buildJsonObject {
+                putTokenFields(source, access, refresh, idToken, account, expiry)
+            }
+            buildJsonObject {
+                raw.forEach { (key, value) ->
+                    if (key != "tokens" && key != "last_refresh") put(key, value)
+                }
+                put("tokens", fields)
+                put("last_refresh", lastRefresh)
+            }
         } else {
-            JsonObject(raw.filterKeys { it !in TOKEN_FIELDS } + fields +
-                mapOf("last_refresh" to JsonPrimitive(Instant.now().toString())))
+            buildJsonObject {
+                putTokenFields(source, access, refresh, idToken, account, expiry, skipKey = "last_refresh")
+                put("last_refresh", lastRefresh)
+            }
         }
         return CodexTokens(access, refresh, account, expiry, root)
     }
 }
+
+private fun JsonObjectBuilder.putTokenFields(
+    source: JsonObject,
+    access: String,
+    refresh: String,
+    idToken: String?,
+    account: String?,
+    expiry: Long?,
+    skipKey: String? = null,
+) {
+    source.forEach { (key, value) ->
+        if (key !in TOKEN_FIELDS && key != skipKey) put(key, value)
+    }
+    put("access_token", access)
+    if (refresh.isNotBlank()) put("refresh_token", refresh)
+    if (idToken != null) put("id_token", idToken)
+    if (account != null) put("account_id", account)
+    if (expiry != null) {
+        val previous = source.longValue("expires_at", "expires")
+        val key = if (source.containsKey("expires")) "expires" else "expires_at"
+        put(key, if (previous != null && previous <= 10_000_000_000L) expiry / 1000 else expiry)
+    }
+}
+
+private val FORM_HEADERS = mapOf("Content-Type" to "application/x-www-form-urlencoded")
 
 private val TOKEN_FIELDS = setOf(
     "access_token", "access", "refresh_token", "refresh", "account_id", "accountId",
@@ -171,36 +204,54 @@ private val TOKEN_FIELDS = setOf(
 )
 
 private fun parseTokens(text: String): CodexTokens? {
-    val root = if (text.count { it == '.' } == 2 && text.length > 40 && !text.startsWith("{")) {
+    val root = if (isRawJwt(text)) {
         buildJsonObject { putJsonObject("tokens") { put("access_token", text) } }
     } else {
-        runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return null
+        parseJsonObjectOrNull(text) ?: return null
     }
     val source = root["tokens"] as? JsonObject ?: root
-    val access = source.stringValue("access_token", "access") ?: root.stringValue("access_token", "access")
+    val fallback = if (source !== root) root else null
+    val access = source.stringValue("access_token", "access")
+        ?: fallback?.stringValue("access_token", "access")
         ?: return null
-    val refresh = source.stringValue("refresh_token", "refresh") ?: root.stringValue("refresh_token", "refresh").orEmpty()
-    val account = accountIdFromAccessToken(access) ?: source.stringValue("account_id", "accountId")
-        ?: root.stringValue("account_id", "accountId")
-    val expiry = expiryFromAccessToken(access) ?: (source.longValue("expires_at", "expires")
-        ?: root.longValue("expires_at", "expires"))?.let { if (it > 10_000_000_000L) it else it * 1000 }
+    val refresh = (source.stringValue("refresh_token", "refresh")
+        ?: fallback?.stringValue("refresh_token", "refresh"))
+        .orEmpty()
+    val payload = jwtPayload(access)
+    val account = payload?.accountIdFromPayload()
+        ?: source.stringValue("account_id", "accountId")
+        ?: fallback?.stringValue("account_id", "accountId")
+    val expiry = payload?.expiryFromPayload()
+        ?: (source.longValue("expires_at", "expires")
+            ?: fallback?.longValue("expires_at", "expires"))
+            ?.let { if (it > 10_000_000_000L) it else it * 1000 }
     return CodexTokens(access, refresh, account, expiry, root)
 }
 
+private fun isRawJwt(text: String): Boolean {
+    if (text.length <= 40 || text[0] == '{') return false
+    val firstDot = text.indexOf('.')
+    if (firstDot < 0) return false
+    val secondDot = text.indexOf('.', firstDot + 1)
+    if (secondDot < 0) return false
+    return text.indexOf('.', secondDot + 1) < 0
+}
+
 private fun jwtPayload(token: String): JsonObject? {
-    val parts = token.split('.')
-    if (parts.size != 3) return null
+    val firstDot = token.indexOf('.')
+    if (firstDot < 0) return null
+    val secondDot = token.indexOf('.', firstDot + 1)
+    if (secondDot < 0 || token.indexOf('.', secondDot + 1) >= 0) return null
     return runCatching {
-        Json.parseToJsonElement(String(Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8)) as? JsonObject
+        val decoded = Base64.getUrlDecoder().decode(token.substring(firstDot + 1, secondDot))
+        PluginJson.parseToJsonElement(String(decoded, Charsets.UTF_8)) as? JsonObject
     }.getOrNull()
 }
 
-private fun accountIdFromAccessToken(token: String): String? {
-    val payload = jwtPayload(token) ?: return null
-    return (payload["https://api.openai.com/auth"] as? JsonObject)?.stringValue("chatgpt_account_id")
-        ?: payload.stringValue("chatgpt_account_id")
-}
+private fun JsonObject.accountIdFromPayload(): String? =
+    (this["https://api.openai.com/auth"] as? JsonObject)?.stringValue("chatgpt_account_id")
+        ?: stringValue("chatgpt_account_id")
 
-private fun expiryFromAccessToken(token: String): Long? = jwtPayload(token)?.longValue("exp")?.let {
+private fun JsonObject.expiryFromPayload(): Long? = longValue("exp")?.let {
     if (it > 10_000_000_000L) it else it * 1000
 }

@@ -3,7 +3,6 @@ package com.sleepysoong.logent.customopenai
 import com.sleepysoong.logent.plugin.PluginAiModel
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.jsonObject
 import java.net.URI
 import java.time.Duration
 import java.time.Instant
@@ -27,34 +26,65 @@ internal object OpenCodeGo {
     const val USER_AGENT = "Logent/"
 
     private const val HOST = "opencode.ai"
-    private val GO_PATHS = listOf("/inference/go", "/zen/go")
+    private const val INFERENCE_GO_PATH = "/inference/go"
+    private const val INFERENCE_GO_PREFIX = "/inference/go/"
+    private const val ZEN_GO_PATH = "/zen/go"
+    private const val ZEN_GO_PREFIX = "/zen/go/"
     private val RESET_MONTH_DAY = DateTimeFormatter.ofPattern("M/d HH:mm")
+    private val TWENTY_FOUR_HOURS: Duration = Duration.ofHours(24)
+    private val USAGE_WINDOWS = arrayOf(
+        "rolling" to "5시간",
+        "weekly" to "주간",
+        "monthly" to "월간",
+    )
+
+    /** URI 파싱 전에 호스트 포함 여부만 빠르게 확인해요. */
+    fun containsHost(value: String): Boolean = value.contains(HOST, ignoreCase = true)
 
     /** opencode.ai의 Go 경로(`/inference/go`, `/zen/go`)면 그 접두사를 돌려줘요. */
     fun rootPath(value: String): String? {
+        if (!containsHost(value)) return null
         val uri = runCatching { URI(value) }.getOrNull() ?: return null
+        return rootPath(uri)
+    }
+
+    /** 이미 파싱한 URI에서 opencode.ai Go 접두사를 확인해요. */
+    fun rootPath(uri: URI?): String? {
+        if (uri == null) return null
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
         if (!uri.host.equals(HOST, ignoreCase = true)) return null
         val path = uri.rawPath.orEmpty()
-        return GO_PATHS.firstOrNull { path == it || path.startsWith("$it/") }
+        return when {
+            path == INFERENCE_GO_PATH || path.startsWith(INFERENCE_GO_PREFIX) -> INFERENCE_GO_PATH
+            path == ZEN_GO_PATH || path.startsWith(ZEN_GO_PREFIX) -> ZEN_GO_PATH
+            else -> null
+        }
     }
 
     fun isEndpoint(value: String): Boolean = rootPath(value) != null
 
     /** Go 구독이 적용되지 않는 일반 종량제 경로예요. */
     fun isPayAsYouGoEndpoint(value: String): Boolean {
+        if (!containsHost(value)) return false
         val uri = runCatching { URI(value) }.getOrNull() ?: return false
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
         if (!uri.host.equals(HOST, ignoreCase = true)) return false
         val path = uri.rawPath.orEmpty()
-        return path.startsWith("/inference/") && !path.startsWith("/inference/go/")
+        return path.startsWith("/inference/") && !path.startsWith(INFERENCE_GO_PREFIX)
     }
 
     /** 같은 Go 게이트웨이의 사용량 조회 주소예요. Go 경로가 아니면 조회하지 않아요. */
     fun usageUrl(value: String): String? {
-        val root = rootPath(value) ?: return null
+        if (!containsHost(value)) return null
         val uri = runCatching { URI(value) }.getOrNull() ?: return null
-        val authority = if (uri.port > 0) "$HOST:${uri.port}" else HOST
+        return usageUrl(uri)
+    }
+
+    /** 이미 파싱한 URI로 같은 Go 게이트웨이의 사용량 조회 주소를 만들어요. */
+    fun usageUrl(uri: URI?): String? {
+        val root = rootPath(uri) ?: return null
+        val port = uri?.port ?: -1
+        val authority = if (port > 0) "$HOST:$port" else HOST
         return "https://$authority$root/v1/usage"
     }
 
@@ -73,35 +103,43 @@ internal object OpenCodeGo {
 
     /** `GET .../v1/usage` 응답을 읽어요. 형식이 다르면 null이에요. */
     fun parseUsage(body: String): Usage? {
-        val root = runCatching { UsageJson.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+        val root = parseJsonObjectOrNull(body) ?: return null
         val usage = root["usage"] as? JsonObject ?: root
-        val windows = listOf(
-            "rolling" to "5시간",
-            "weekly" to "주간",
-            "monthly" to "월간",
-        ).mapNotNull { (key, label) ->
-            val value = usage[key] as? JsonObject ?: return@mapNotNull null
-            val percent = (value["percent"] as? JsonPrimitive)?.content?.toDoubleOrNull() ?: return@mapNotNull null
-            Window(
-                label = label,
-                remainingPercent = (100.0 - percent).coerceIn(0.0, 100.0),
-                status = (value["status"] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() } ?: "ok",
-                resetsAt = (value["resetsAt"] as? JsonPrimitive)?.content?.let { text ->
-                    runCatching { Instant.parse(text) }.getOrNull()
-                },
+        val windows = ArrayList<Window>(USAGE_WINDOWS.size)
+        for ((key, label) in USAGE_WINDOWS) {
+            val value = usage[key] as? JsonObject ?: continue
+            val percent = (value["percent"] as? JsonPrimitive)?.content?.toDoubleOrNull() ?: continue
+            windows.add(
+                Window(
+                    label = label,
+                    remainingPercent = (100.0 - percent).coerceIn(0.0, 100.0),
+                    status = value.stringValue("status") ?: "ok",
+                    resetsAt = (value["resetsAt"] as? JsonPrimitive)?.content?.let { text ->
+                        runCatching { Instant.parse(text) }.getOrNull()
+                    },
+                ),
             )
         }
-        return windows.takeIf { it.isNotEmpty() }?.let(::Usage)
+        return if (windows.isNotEmpty()) Usage(windows) else null
     }
 
     /** 설정 화면에 한 줄로 보여 줄 요약이에요. 예: `5시간 98% 남음(2시간 뒤) · 주간 70% 남음(11/16 09:00) · 월간 63% 남음(12/8 20:45)`. */
-    fun formatUsage(usage: Usage, zone: ZoneId, now: Instant): String {
-        return usage.windows.joinToString(" · ") { window ->
-            when {
-                window.status != "ok" -> "${window.label} ${window.status}"
-                window.resetsAt == null -> "${window.label} ${window.remainingPercent.roundPercent()}% 남음"
-                else -> "${window.label} ${window.remainingPercent.roundPercent()}% 남음" +
-                    "(${resetText(window.resetsAt, zone, now)})"
+    fun formatUsage(usage: Usage, zone: ZoneId, now: Instant): String = buildString(96) {
+        usage.windows.forEachIndexed { index, window ->
+            if (index > 0) append(" · ")
+            append(window.label)
+            append(' ')
+            if (window.status != "ok") {
+                append(window.status)
+            } else {
+                append(window.remainingPercent.roundPercent())
+                append("% 남음")
+                val resetsAt = window.resetsAt
+                if (resetsAt != null) {
+                    append('(')
+                    append(resetText(resetsAt, zone, now))
+                    append(')')
+                }
             }
         }
     }
@@ -131,7 +169,7 @@ internal object OpenCodeGo {
         val duration = Duration.between(now, at)
         return if (duration.isNegative) {
             "곧"
-        } else if (duration <= Duration.ofHours(24)) {
+        } else if (duration <= TWENTY_FOUR_HOURS) {
             val hours = duration.toHours()
             val minutes = duration.minusHours(hours).toMinutes()
             when {
@@ -155,8 +193,6 @@ internal object OpenCodeGo {
     )
 
     data class Usage(val windows: List<Window>)
-
-    private val UsageJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
 
     private val MODELS = listOf(
         PluginAiModel("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 1_000_000),

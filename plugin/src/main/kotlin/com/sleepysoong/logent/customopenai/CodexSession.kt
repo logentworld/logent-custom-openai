@@ -7,7 +7,6 @@ import com.sleepysoong.logent.plugin.PluginAiStreamEvent
 import com.sleepysoong.logent.plugin.PluginHost
 import com.sleepysoong.logent.plugin.PluginHttpRequest
 import com.sleepysoong.logent.plugin.PluginHttpResponse
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -16,7 +15,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import kotlinx.serialization.json.putJsonObject
 
 /** Codex 구독의 Responses 프로토콜을 공개 호스트 HTTP로만 실행해요. */
 internal class CodexSession(
@@ -43,7 +41,7 @@ internal class CodexSession(
             PluginHttpRequest(
                 method = "POST",
                 url = profile.endpoint,
-                headers = buildMap {
+                headers = buildMap(8) {
                     put("Authorization", "Bearer ${tokens.accessToken}")
                     tokens.accountId?.let { put("chatgpt-account-id", it) }
                     put("OpenAI-Beta", "responses=experimental")
@@ -58,7 +56,7 @@ internal class CodexSession(
                 maxResponseBytes = 4 * 1024 * 1024,
             ),
             accumulator::accept,
-            setOf("chatgpt-account-id"),
+            CODEX_PROTECTED_HEADERS,
         ).getOrThrow()
         if (response.status !in 200..299) throw response.codexError()
         if (!accumulator.hasData && response.body.isNotBlank()) accumulator.ingest(response.body)
@@ -93,7 +91,7 @@ internal class CodexSession(
                             put("status", "completed")
                             put("content", JsonArray(parts))
                         })
-                        message.toolCalls.orEmpty().forEach { call ->
+                        message.toolCalls?.forEach { call ->
                             add(buildJsonObject {
                                 put("type", "function_call")
                                 put("call_id", call.id)
@@ -130,17 +128,20 @@ internal class CodexSession(
             }
             put("stream", true)
             put("store", false)
-            putJsonObject("reasoning") { put("effort", "medium") }
+            put("reasoning", DEFAULT_REASONING)
         }
     }
 }
+
+private val CODEX_PROTECTED_HEADERS = setOf("chatgpt-account-id")
+private val DEFAULT_REASONING = buildJsonObject { put("effort", "medium") }
 
 private fun JsonElement?.asContentParts(assistant: Boolean): List<JsonElement> {
     val textType = if (assistant) "output_text" else "input_text"
     fun textPart(text: String) = buildJsonObject {
         put("type", textType)
         put("text", text)
-        if (assistant) put("annotations", buildJsonArray {})
+        if (assistant) put("annotations", EmptyJsonArray)
     }
     return when (this) {
         null, is JsonNull -> emptyList()
@@ -176,7 +177,7 @@ private fun JsonElement?.asText(): String = when (this) {
 }
 
 private fun PluginHttpResponse.codexError(): PluginAiException {
-    val detail = runCatching { Json.parseToJsonElement(body) as? JsonObject }.getOrNull()?.apiMessage()
+    val detail = parseJsonObjectOrNull(body)?.apiMessage()
     val message = when (status) {
         400 -> "요청 형식이 올바르지 않아요. 모델과 대화 기록을 확인해 주세요."
         401 -> "Codex 로그인이 만료됐어요. ChatGPT 계정으로 다시 로그인해 주세요."
@@ -187,21 +188,4 @@ private fun PluginHttpResponse.codexError(): PluginAiException {
         else -> "Codex 요청이 실패했어요. (HTTP $status)"
     }
     return PluginAiException(message + detail?.let { " · $it" }.orEmpty(), status, retryAfterSeconds())
-}
-
-internal fun JsonObject.stringValue(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
-    (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
-}
-
-internal fun JsonObject.longValue(vararg keys: String): Long? = keys.firstNotNullOfOrNull { key ->
-    (this[key] as? JsonPrimitive)?.content?.toLongOrNull()
-}
-
-internal fun JsonObject.apiMessage(): String? {
-    val error = this["error"]
-    return (stringValue("error_description") ?: when (error) {
-        is JsonObject -> error.stringValue("message", "code")
-        is JsonPrimitive -> error.content
-        else -> stringValue("detail", "message")
-    })?.trim()?.take(200)?.takeIf { it.isNotBlank() }
 }

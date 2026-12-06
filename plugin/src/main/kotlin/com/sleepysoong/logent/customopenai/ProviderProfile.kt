@@ -34,13 +34,25 @@ internal class ProviderProfile(entry: PluginSettingEntry) {
         else -> configuredEndpoint.ifBlank { OPENAI_ENDPOINT }
     }
 
+    /** 한 프로필에서 반복되는 endpoint URI 파싱을 한 번만 수행해요. */
+    val endpointUri: URI? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        runCatching { URI(endpoint) }.getOrNull()
+    }
+
+    /** Chat Completions 전체 요청 주소를 필요할 때 한 번만 정규화해요. */
+    val chatCompletionsEndpoint: String by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        ProviderEndpoint.chatCompletions(endpoint, endpointUri)
+    }
+
     /**
      * 이 프로필이 OpenCode Go 구독 경로를 가리키는지 여부예요.
      *
      * Go는 모델 ID가 일반 OpenAI·NVIDIA와 다르고 세션 헤더·사용량 조회가 붙어서,
      * endpoint만 보고 같은 판단을 여러 곳에서 되풀이하지 않도록 여기서 한 번 정해요.
      */
-    val isOpenCodeGo: Boolean = type != CODEX_TYPE && OpenCodeGo.isEndpoint(ProviderEndpoint.chatCompletions(endpoint))
+    val isOpenCodeGo: Boolean = type != CODEX_TYPE &&
+        OpenCodeGo.containsHost(endpoint) &&
+        OpenCodeGo.rootPath(endpointUri) != null
 
     val model: String = when {
         type == NVIDIA_TYPE -> configuredModel.takeUnless { it.isBlank() || it == OPENAI_MODEL }
@@ -58,7 +70,7 @@ internal class ProviderProfile(entry: PluginSettingEntry) {
         if (type != OPENAI_TYPE && type != NVIDIA_TYPE && type != CODEX_TYPE) {
             throw PluginAiException("지원하지 않는 AI 제공자 종류예요.")
         }
-        val uri = runCatching { URI(endpoint) }.getOrNull()
+        val uri = endpointUri
         if (uri == null || uri.scheme != "https" || uri.host.isNullOrBlank() ||
             uri.userInfo != null || uri.rawFragment != null
         ) {
