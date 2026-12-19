@@ -32,7 +32,11 @@ rootProject.name = "logent-custom-openai"
 include(":plugin")
 
 if (providers.gradleProperty("logentPluginApiSource").orNull == "true") {
-    includeBuild("../logent-plugin-api") {
+    val apiSourceDir = listOf("../logent-plugin-api", "../plugin")
+        .map { file(it) }
+        .firstOrNull { it.isDirectory }
+        ?: file("../logent-plugin-api")
+    includeBuild(apiSourceDir) {
         dependencySubstitution {
             substitute(module("${apiPin.getProperty("group")}:${apiPin.getProperty("artifact")}"))
                 .using(project(":plugin-api"))
