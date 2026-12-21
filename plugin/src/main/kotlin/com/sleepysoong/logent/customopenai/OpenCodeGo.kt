@@ -26,6 +26,7 @@ internal object OpenCodeGo {
     const val USER_AGENT = "Logent/"
 
     private const val HOST = "opencode.ai"
+    private const val MAX_STATUS_LENGTH = 40
     private const val INFERENCE_GO_PATH = "/inference/go"
     private const val INFERENCE_GO_PREFIX = "/inference/go/"
     private const val ZEN_GO_PATH = "/zen/go"
@@ -130,7 +131,7 @@ internal object OpenCodeGo {
             append(window.label)
             append(' ')
             if (window.status != "ok") {
-                append(window.status)
+                append(sanitizeStatus(window.status))
             } else {
                 append(window.remainingPercent.roundPercent())
                 append("% 남음")
@@ -173,7 +174,8 @@ internal object OpenCodeGo {
             val hours = duration.toHours()
             val minutes = duration.minusHours(hours).toMinutes()
             when {
-                hours > 0 -> "${hours}시간 ${minutes}분 뒤"
+                hours > 0 && minutes > 0 -> "${hours}시간 ${minutes}분 뒤"
+                hours > 0 -> "${hours}시간 뒤"
                 minutes > 0 -> "${minutes}분 뒤"
                 else -> "1분 안"
             }
@@ -181,6 +183,9 @@ internal object OpenCodeGo {
             at.atZone(zone).format(RESET_MONTH_DAY)
         }
     }
+
+    private fun sanitizeStatus(status: String): String =
+        status.filterNot { it.isISOControl() }.trim().take(MAX_STATUS_LENGTH).ifEmpty { "상태 확인 필요" }
 
     private fun Double.roundPercent(): Long = kotlin.math.round(this).toLong()
 

@@ -399,7 +399,7 @@ class CustomOpenAiPlugin internal constructor(private val usageDispatcher: Corou
                 message = message,
                 inputTokens = usage?.intValue("prompt_tokens"),
                 outputTokens = usage?.intValue("completion_tokens"),
-                responseModel = root.rawString("model"),
+                responseModel = root.stringValue("model"),
             )
         }
 

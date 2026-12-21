@@ -4,8 +4,8 @@ OpenAI 호환 서버·NVIDIA NIM·Codex 구독·OpenCode Go 구독을 여러 프
 
 ## 시작하기
 
-1. API **5.0.0**을 포함한 Logent에 `.lpg`를 설치해요.
-2. **설정 → 플러그인과 스킬 → 플러그인 관리 → AI 제공자 → 제공자 추가**에서 이름·종류·endpoint·모델·선택 인증을 저장해요. 프로필은 최대 32개까지 추가·수정·삭제할 수 있어요.
+1. API **5.0.1**을 포함한 Logent에 `.lpg`를 설치해요.
+2. **설정 → 플러그인과 스킬 → 플러그인 관리 → AI 제공자 → 제공자 추가**에서 이름·종류·endpoint·모델·선택 인증을 저장해요. 설정 그룹에는 프로필을 최대 32개까지 추가·수정·삭제할 수 있고, 코어는 그중 최대 16개까지 AI 제공자로 등록해요.
 3. 모델 설정에서 해당 프로필을 선택해요. 키와 기본 모델은 프로필에서 관리하며, 모델 화면에서 고른 모델이 있으면 그 값을 우선해요. 단, OpenCode Go에서 OpenAI 양식 기본값 `gpt-4.1-mini`는 선택하지 않은 값으로 취급해 프로필 모델을 써요.
 
 프로필마다 서버·기본 모델·비밀값이 격리돼요. 이름이나 순서를 바꿔도 항목 ID와 제공자 ID는 그대로 유지해요. 저장한 변경은 새 기여 세대와 다음 실행부터 적용하고, 이미 시작한 실행은 고정한 endpoint·프로필 기본 모델·인증·대화 ID를 계속 써요. 각 요청에서 모델 화면의 선택값을 전달하면 위 우선순위에 따라 사용해요. 실행 도중 프로필을 삭제해도 다른 제공자로 전환하지 않아요.
@@ -39,7 +39,7 @@ Go 구독은 일반 종량제와 게이트웨이 경로가 달라서, 아래 세
 - Go를 구독한 워크스페이스의 개인 API 키를 `Bearer` 없이 **API 키**에 넣고, 키 권한의 **Models: Request**를 허용해요.
 - **모델**은 `opencode-go/` 접두사 없이 `deepseek-v4.1-flash`·`glm-5.3`·`kimi-k3`처럼 Go가 제공하는 ID를 넣어요. Go endpoint에서는 이 칸이 비어 있거나 OpenAI 기본값(`gpt-4.1-mini`)이면 `deepseek-v4.1-flash`로 해석해요. 모델 화면의 선택값도 비어 있거나 `gpt-4.1-mini`이면 프로필 모델을 쓰고, 다른 선택값은 우선해요. 모델 선택 화면에는 Go 모델 목록을 함께 보여 줘요.
 
-Go endpoint에만 실제 대화 ID의 `x-opencode-session`과 자체 `User-Agent`를 붙여요. API의 `protectedHeaders`로 다른 출처 리다이렉트에 대화 ID를 넘기지 않아요. 대화 ID가 없거나 HTTP 헤더로 안전하지 않으면 요청을 보내기 전에 오류로 알려요.
+Go endpoint에만 실제 대화 ID의 `x-opencode-session` 헤더를 붙여요(`Logent/<앱 버전>` 형식의 `User-Agent`는 모든 OpenAI 호환·NVIDIA NIM 요청에 함께 보내요). API의 `protectedHeaders`로 다른 출처 리다이렉트에 대화 ID를 넘기지 않아요. 대화 ID가 없거나 HTTP 헤더로 안전하지 않으면 요청을 보내기 전에 오류로 알려요.
 
 ### 사용량 표시
 
@@ -65,7 +65,7 @@ Go 오류는 원인과 해결책을 함께 알려 줘요.
 
 ## 개발
 
-프로덕션 의존성은 `plugin-api.lock`의 API `5.0.0` artifact뿐이에요. manifest의 `apiMin`·`apiMax`는 정수 major 계약인 `5`를 사용하며, 파생 설정·반복 설정·조건부 인증 저장에는 **5.0.0 이상** 호스트가 필요해요. 코어 내부 클래스·직접 HTTP 클라이언트를 사용하지 않고 공개 `PluginHost.http`·`httpStream`·설정 API와 `PluginDerivedSettingsHost`만 사용해요. 기존 단일 endpoint·키 설정이나 내장 NVIDIA·Codex 설정의 변환 경로는 제공하지 않아요.
+프로덕션 의존성은 `plugin-api.lock`의 API `5.0.1` artifact뿐이에요. manifest의 `apiMin`·`apiMax`는 정수 major 계약인 `5`를 사용하며, 파생 설정·반복 설정·조건부 인증 저장에는 **5.0.1 이상** 호스트가 필요해요. 코어 내부 클래스·직접 HTTP 클라이언트를 사용하지 않고 공개 `PluginHost.http`·`httpStream`·설정 API와 `PluginDerivedSettingsHost`만 사용해요. 기존 단일 endpoint·키 설정이나 내장 NVIDIA·Codex 설정의 변환 경로는 제공하지 않아요.
 
 ```bash
 ./scripts/build.sh -PlogentPluginApiMavenLocal=true

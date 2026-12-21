@@ -31,7 +31,6 @@ trap restore_version EXIT
 printf '%s\n' "$next" > VERSION
 ./scripts/test.sh "$@"
 ./scripts/build.sh "$@"
-name="logent-custom-openai"
 # 변경 사항과 VERSION 변경을 커밋 두 개로 나눠요.
 git add -A
 git reset --quiet -- VERSION

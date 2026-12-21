@@ -72,10 +72,10 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
         val event = parse(payload)
         when (event.stringValue("type")) {
             "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta" -> {
-                event.stringValue("delta")?.let { onEvent(PluginAiStreamEvent.Reasoning(it)) }
+                event.rawString("delta")?.takeIf { it.isNotEmpty() }?.let { onEvent(PluginAiStreamEvent.Reasoning(it)) }
             }
             "response.output_text.delta", "response.refusal.delta" -> {
-                event.stringValue("delta")?.let {
+                event.rawString("delta")?.takeIf { it.isNotEmpty() }?.let {
                     text.append(it)
                     onEvent(PluginAiStreamEvent.Content(it))
                 }
@@ -90,12 +90,15 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
             "response.function_call_arguments.delta" -> {
                 val id = event.stringValue("item_id")?.let { itemCalls?.get(it) } ?: return
                 val call = calls?.get(id) ?: return
-                event.stringValue("delta")?.let { call.arguments.append(it) }
+                event.rawString("delta")?.takeIf { it.isNotEmpty() }?.let { call.arguments.append(it) }
             }
             "response.function_call_arguments.done" -> {
                 val id = event.stringValue("item_id")?.let { itemCalls?.get(it) } ?: return
                 val call = calls?.get(id) ?: return
-                event.stringValue("arguments")?.let { call.arguments.setLength(0); call.arguments.append(it) }
+                event.rawString("arguments")?.takeIf { it.isNotEmpty() }?.let {
+                    call.arguments.setLength(0)
+                    call.arguments.append(it)
+                }
             }
             "response.completed", "response.done", "response.incomplete" -> {
                 completed = true
@@ -160,7 +163,11 @@ internal class ResponsesStream(private val onEvent: (PluginAiStreamEvent) -> Uni
         for (i in 0 until content.size) {
             val obj = content[i] as? JsonObject ?: continue
             when (obj.stringValue("type")) {
-                "output_text", "text", "refusal" -> obj.stringValue("text", "refusal")?.let(target::append)
+                "output_text", "text", "refusal" -> {
+                    val value = obj.rawString("text")?.takeIf { it.isNotEmpty() }
+                        ?: obj.rawString("refusal")?.takeIf { it.isNotEmpty() }
+                    value?.let(target::append)
+                }
             }
         }
     }

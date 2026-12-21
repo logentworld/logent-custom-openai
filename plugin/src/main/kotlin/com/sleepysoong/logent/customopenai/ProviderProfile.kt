@@ -14,11 +14,12 @@ internal const val NVIDIA_ENDPOINT = "https://integrate.api.nvidia.com/v1"
 internal const val NVIDIA_MODEL = "deepseek-ai/deepseek-v4.1-flash"
 internal const val CODEX_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
 internal const val CODEX_MODEL = "gpt-5.6-sol"
+internal const val MAX_PROVIDER_NAME_LENGTH = 80
 
 /** 실행 시작에 읽은 한 프로필의 설정을 다른 프로필과 섞지 않고 유지해요. */
 internal class ProviderProfile(entry: PluginSettingEntry) {
     val id = entry.id
-    val name = entry.values["name"].orEmpty().trim().ifBlank { "AI 제공자" }
+    val name = entry.values["name"].orEmpty().trim().take(MAX_PROVIDER_NAME_LENGTH).ifBlank { "AI 제공자" }
     val type = entry.values["type"].orEmpty().ifBlank { OPENAI_TYPE }
     val apiKey = entry.values["api-key"].orEmpty().trim()
     val authJson = entry.values["auth-json"].orEmpty()

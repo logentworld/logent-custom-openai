@@ -52,6 +52,45 @@ class OpenCodeGoIdentityRegressionTest {
         assertEquals(500_000, provider.models.single { it.id == "grok-4.7" }.contextWindow)
     }
 
+    @Test
+    fun `protectedHeaders를 지원하지 않는 호스트에서는 일반 http로 우회하지 않고 실패해요`() = runBlocking {
+        for (stream in listOf(false, true)) {
+            val unprotectedCalls = mutableListOf<PluginHttpRequest>()
+            val base = IdentityHost("conversation-1")
+            val host = object : PluginHost by base {
+                override suspend fun http(request: PluginHttpRequest): Result<PluginHttpResponse> {
+                    unprotectedCalls += request
+                    return Result.success(
+                        PluginHttpResponse(
+                            200,
+                            emptyMap(),
+                            """{"choices":[{"message":{"role":"assistant","content":"ok"}}]}""",
+                        ),
+                    )
+                }
+
+                override suspend fun http(
+                    request: PluginHttpRequest,
+                    protectedHeaders: Set<String>,
+                ): Result<PluginHttpResponse> =
+                    Result.failure(UnsupportedOperationException("protectedHeaders 미지원"))
+
+                override suspend fun httpStream(
+                    request: PluginHttpRequest,
+                    onLine: (String) -> Unit,
+                    protectedHeaders: Set<String>,
+                ): Result<PluginHttpResponse> =
+                    Result.failure(UnsupportedOperationException("httpStream 미지원"))
+            }
+            val failure = runCatching {
+                val session = provider(host).open(host)
+                if (stream) session.completeStreaming(request()) {} else session.complete(request())
+            }.exceptionOrNull()
+            assertTrue("Expected UnsupportedOperationException", failure is UnsupportedOperationException)
+            assertTrue(unprotectedCalls.isEmpty())
+        }
+    }
+
     private fun provider(host: PluginHost) =
         CustomOpenAiPlugin().services(host).filterIsInstance<PluginAiProvider>().single()
 

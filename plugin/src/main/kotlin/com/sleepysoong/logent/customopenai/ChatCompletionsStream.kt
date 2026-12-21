@@ -43,13 +43,14 @@ internal class ChatCompletionsStream(
         if (!finished) throw PluginAiException("OpenAI 호환 스트림이 완료되기 전에 끊겼어요.")
         if (!hasData) throw PluginAiException("OpenAI 호환 스트림에 응답 데이터가 없어요.")
         val content = text.toString()
-        val toolCalls = calls?.takeIf { it.isNotEmpty() }?.map { (index, builder) ->
+        val toolCalls = calls?.entries?.mapNotNull { (index, builder) ->
+            val name = builder.name.toString().takeIf { it.isNotBlank() } ?: return@mapNotNull null
             ApiToolCall(
-                id = builder.id ?: "call_$index",
+                id = builder.id?.takeIf { it.isNotBlank() } ?: "call_$index",
                 type = "function",
-                function = ApiFunctionCall(builder.name.toString(), builder.arguments.toString().ifEmpty { "{}" }),
+                function = ApiFunctionCall(name, builder.arguments.toString().ifEmpty { "{}" }),
             )
-        }
+        }?.ifEmpty { null }
         if (content.isEmpty() && toolCalls == null) throw PluginAiException("OpenAI 호환 모델이 빈 응답을 반환했어요.")
         return ChatResult(
             message = ApiMessage(
@@ -76,13 +77,13 @@ internal class ChatCompletionsStream(
         val root = runCatching { PluginJson.parseToJsonElement(payload).jsonObject }
             .getOrElse { throw PluginAiException("OpenAI 호환 스트림을 해석하지 못했어요.", cause = it) }
         root["error"]?.let { throw PluginAiException(streamError(it)) }
-        root.rawString("model")?.let { responseModel = it }
+        root.stringValue("model")?.let { responseModel = it }
         (root["usage"] as? JsonObject)?.let { usage ->
             usage.intValue("prompt_tokens")?.let { inputTokens = it }
             usage.intValue("completion_tokens")?.let { outputTokens = it }
         }
         val choice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
-        if (choice?.rawString("finish_reason") != null) finished = true
+        if (choice?.stringValue("finish_reason") != null) finished = true
         val delta = choice?.get("delta") as? JsonObject ?: return
         delta.rawString("content")?.takeIf { it.isNotEmpty() }?.let {
             text.append(it)
@@ -97,7 +98,7 @@ internal class ChatCompletionsStream(
             val call = toolCalls[i] as? JsonObject ?: continue
             val index = call.intValue("index") ?: 0
             val builder = callMap.getOrPut(index) { CallBuilder() }
-            call.rawString("id")?.let { builder.id = it }
+            call.stringValue("id")?.let { builder.id = it }
             val function = call["function"] as? JsonObject ?: continue
             function.rawString("name")?.let { builder.name.append(it) }
             function.rawString("arguments")?.let { builder.arguments.append(it) }
